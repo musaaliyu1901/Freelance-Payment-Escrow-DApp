@@ -225,3 +225,76 @@
 (define-read-only (get-contract-balance)
   (stx-get-balance (as-contract tx-sender))
 )
+
+(define-data-var milestone-counter uint u0)
+
+(define-map milestones
+  uint
+  {
+    escrow-id: uint,
+    title: (string-ascii 64),
+    amount: uint,
+    status: (string-ascii 20),
+    created-at: uint,
+    completed-at: (optional uint)
+  }
+)
+
+(define-map escrow-milestones
+  uint
+  (list 10 uint)
+)
+
+(define-public (create-milestone (escrow-id uint) (title (string-ascii 64)) (amount uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_INVALID_ESCROW))
+      (milestone-id (+ (var-get milestone-counter) u1))
+      (existing-milestones (default-to (list) (map-get? escrow-milestones escrow-id)))
+    )
+    (asserts! (is-eq tx-sender (get client escrow)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status escrow) "active") ERR_ESCROW_NOT_ACTIVE)
+    (asserts! (> amount u0) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (<= (len existing-milestones) u9) ERR_INVALID_ESCROW)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set milestones milestone-id
+      {
+        escrow-id: escrow-id,
+        title: title,
+        amount: amount,
+        status: "pending",
+        created-at: stacks-block-height,
+        completed-at: none
+      }
+    )
+    (map-set escrow-milestones escrow-id (unwrap! (as-max-len? (append existing-milestones milestone-id) u10) ERR_INVALID_ESCROW))
+    (var-set milestone-counter milestone-id)
+    (ok milestone-id)
+  )
+)
+
+(define-public (complete-milestone (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_INVALID_ESCROW))
+      (escrow (unwrap! (map-get? escrows (get escrow-id milestone)) ERR_INVALID_ESCROW))
+    )
+    (asserts! (is-eq tx-sender (get client escrow)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status milestone) "pending") ERR_ESCROW_NOT_ACTIVE)
+    (try! (as-contract (stx-transfer? (get amount milestone) tx-sender (get freelancer escrow))))
+    (map-set milestones milestone-id (merge milestone { status: "completed", completed-at: (some stacks-block-height) }))
+    (ok true)
+  )
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+  (map-get? milestones milestone-id)
+)
+
+(define-read-only (get-escrow-milestones (escrow-id uint))
+  (map-get? escrow-milestones escrow-id)
+)
+
+(define-read-only (get-milestone-counter)
+  (var-get milestone-counter)
+)
