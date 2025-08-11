@@ -9,6 +9,10 @@
 (define-constant ERR_INVALID_VOTE (err u107))
 (define-constant ERR_VOTING_ENDED (err u108))
 
+(define-constant ERR_ALREADY_RATED (err u109))
+(define-constant ERR_INVALID_RATING (err u110))
+(define-constant ERR_CANNOT_RATE_SELF (err u111))
+
 (define-data-var escrow-counter uint u0)
 (define-data-var arbitrator-fee-percentage uint u5)
 
@@ -297,4 +301,113 @@
 
 (define-read-only (get-milestone-counter)
   (var-get milestone-counter)
+)
+
+
+(define-map freelancer-stats
+  principal
+  {
+    total-escrows: uint,
+    completed-escrows: uint,
+    total-earnings: uint,
+    average-rating: uint,
+    total-ratings: uint,
+    dispute-losses: uint
+  }
+)
+
+(define-map escrow-ratings
+  { escrow-id: uint, rater: principal }
+  { rating: uint, comment: (string-ascii 128), rated-at: uint }
+)
+
+(define-private (update-freelancer-completion (freelancer principal) (amount uint))
+  (let
+    (
+      (current-stats (default-to 
+        { total-escrows: u0, completed-escrows: u0, total-earnings: u0, 
+          average-rating: u0, total-ratings: u0, dispute-losses: u0 }
+        (map-get? freelancer-stats freelancer)))
+    )
+    (map-set freelancer-stats freelancer
+      (merge current-stats {
+        completed-escrows: (+ (get completed-escrows current-stats) u1),
+        total-earnings: (+ (get total-earnings current-stats) amount)
+      })
+    )
+  )
+)
+
+(define-private (update-freelancer-dispute-loss (freelancer principal))
+  (let
+    (
+      (current-stats (default-to 
+        { total-escrows: u0, completed-escrows: u0, total-earnings: u0, 
+          average-rating: u0, total-ratings: u0, dispute-losses: u0 }
+        (map-get? freelancer-stats freelancer)))
+    )
+    (map-set freelancer-stats freelancer
+      (merge current-stats {
+        dispute-losses: (+ (get dispute-losses current-stats) u1)
+      })
+    )
+  )
+)
+
+(define-public (rate-freelancer (escrow-id uint) (rating uint) (comment (string-ascii 128)))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_INVALID_ESCROW))
+      (freelancer (get freelancer escrow))
+      (current-stats (default-to 
+        { total-escrows: u0, completed-escrows: u0, total-earnings: u0, 
+          average-rating: u0, total-ratings: u0, dispute-losses: u0 }
+        (map-get? freelancer-stats freelancer)))
+      (new-total-ratings (+ (get total-ratings current-stats) u1))
+      (new-average (/ (+ (* (get average-rating current-stats) (get total-ratings current-stats)) rating) new-total-ratings))
+    )
+    (asserts! (is-eq tx-sender (get client escrow)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status escrow) "completed") ERR_ESCROW_NOT_ACTIVE)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (not (is-eq tx-sender freelancer)) ERR_CANNOT_RATE_SELF)
+    (asserts! (is-none (map-get? escrow-ratings { escrow-id: escrow-id, rater: tx-sender })) ERR_ALREADY_RATED)
+    (map-set escrow-ratings { escrow-id: escrow-id, rater: tx-sender }
+      { rating: rating, comment: comment, rated-at: stacks-block-height }
+    )
+    (map-set freelancer-stats freelancer
+      (merge current-stats {
+        average-rating: new-average,
+        total-ratings: new-total-ratings
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-freelancer-reputation (freelancer principal))
+  (map-get? freelancer-stats freelancer)
+)
+
+(define-read-only (get-escrow-rating (escrow-id uint) (rater principal))
+  (map-get? escrow-ratings { escrow-id: escrow-id, rater: rater })
+)
+
+(define-read-only (calculate-reputation-score (freelancer principal))
+  (let
+    (
+      (stats (unwrap! (map-get? freelancer-stats freelancer) (err u0)))
+      (completion-rate (if (> (get total-escrows stats) u0)
+        (/ (* (get completed-escrows stats) u100) (get total-escrows stats))
+        u0))
+      (dispute-penalty (if (> (get completed-escrows stats) u0)
+        (/ (* (get dispute-losses stats) u20) (get completed-escrows stats))
+        u0))
+      (rating-score (if (> (get total-ratings stats) u0)
+        (* (get average-rating stats) u20)
+        u0))
+      (base-score (+ completion-rate rating-score))
+      (final-score (if (>= base-score dispute-penalty) (- base-score dispute-penalty) u0))
+    )
+    (ok final-score)
+  )
 )
