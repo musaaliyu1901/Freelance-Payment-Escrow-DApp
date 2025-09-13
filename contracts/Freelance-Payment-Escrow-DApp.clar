@@ -13,6 +13,12 @@
 (define-constant ERR_INVALID_RATING (err u110))
 (define-constant ERR_CANNOT_RATE_SELF (err u111))
 
+(define-constant ERR_INVALID_TEMPLATE (err u112))
+(define-constant ERR_TEMPLATE_INACTIVE (err u113))
+(define-constant ERR_TEMPLATE_EXPIRED (err u114))
+
+(define-data-var template-counter uint u0)
+
 (define-data-var escrow-counter uint u0)
 (define-data-var arbitrator-fee-percentage uint u5)
 
@@ -410,4 +416,115 @@
     )
     (ok final-score)
   )
+)
+
+
+(define-map escrow-templates
+  uint
+  {
+    creator: principal,
+    title: (string-ascii 64),
+    description: (string-ascii 256),
+    amount: uint,
+    deadline-blocks: uint,
+    max-uses: uint,
+    current-uses: uint,
+    active: bool,
+    created-at: uint,
+    expires-at: (optional uint)
+  }
+)
+
+(define-map template-usage
+  { template-id: uint, freelancer: principal }
+  { escrow-id: uint, used-at: uint }
+)
+
+(define-public (create-template (title (string-ascii 64)) (description (string-ascii 256)) 
+                               (amount uint) (deadline-blocks uint) (max-uses uint) 
+                               (expires-in-blocks (optional uint)))
+  (let
+    (
+      (template-id (+ (var-get template-counter) u1))
+      (expires-at (match expires-in-blocks
+        some-blocks (some (+ stacks-block-height some-blocks))
+        none))
+    )
+    (asserts! (> amount u0) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (> deadline-blocks u0) ERR_INVALID_TEMPLATE)
+    (asserts! (> max-uses u0) ERR_INVALID_TEMPLATE)
+    (map-set escrow-templates template-id
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        amount: amount,
+        deadline-blocks: deadline-blocks,
+        max-uses: max-uses,
+        current-uses: u0,
+        active: true,
+        created-at: stacks-block-height,
+        expires-at: expires-at
+      }
+    )
+    (var-set template-counter template-id)
+    (ok template-id)
+  )
+)
+
+(define-public (accept-template (template-id uint))
+  (let
+    (
+      (template (unwrap! (map-get? escrow-templates template-id) ERR_INVALID_TEMPLATE))
+      (escrow-id (+ (var-get escrow-counter) u1))
+    )
+    (asserts! (get active template) ERR_TEMPLATE_INACTIVE)
+    (asserts! (< (get current-uses template) (get max-uses template)) ERR_INVALID_TEMPLATE)
+    (asserts! (match (get expires-at template)
+      some-expiry (<= stacks-block-height some-expiry)
+      true) ERR_TEMPLATE_EXPIRED)
+    (asserts! (is-none (map-get? template-usage { template-id: template-id, freelancer: tx-sender })) ERR_INVALID_TEMPLATE)
+    (try! (stx-transfer? (get amount template) (get creator template) (as-contract tx-sender)))
+    (map-set escrows escrow-id
+      {
+        client: (get creator template),
+        freelancer: tx-sender,
+        amount: (get amount template),
+        description: (get description template),
+        status: "active",
+        created-at: stacks-block-height,
+        deadline: (+ stacks-block-height (get deadline-blocks template)),
+        dispute-id: none
+      }
+    )
+    (map-set template-usage { template-id: template-id, freelancer: tx-sender }
+      { escrow-id: escrow-id, used-at: stacks-block-height })
+    (map-set escrow-templates template-id 
+      (merge template { current-uses: (+ (get current-uses template) u1) }))
+    (var-set escrow-counter escrow-id)
+    (ok escrow-id)
+  )
+)
+
+(define-public (toggle-template-status (template-id uint))
+  (let
+    (
+      (template (unwrap! (map-get? escrow-templates template-id) ERR_INVALID_TEMPLATE))
+    )
+    (asserts! (is-eq tx-sender (get creator template)) ERR_NOT_AUTHORIZED)
+    (ok (map-set escrow-templates template-id 
+         (merge template { active: (not (get active template)) })))
+  )
+)
+
+(define-read-only (get-template (template-id uint))
+  (map-get? escrow-templates template-id)
+)
+
+(define-read-only (get-template-usage (template-id uint) (freelancer principal))
+  (map-get? template-usage { template-id: template-id, freelancer: freelancer })
+)
+
+(define-read-only (get-template-counter)
+  (var-get template-counter)
 )
