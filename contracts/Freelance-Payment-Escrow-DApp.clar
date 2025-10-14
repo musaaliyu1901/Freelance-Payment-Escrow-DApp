@@ -17,6 +17,9 @@
 (define-constant ERR_TEMPLATE_INACTIVE (err u113))
 (define-constant ERR_TEMPLATE_EXPIRED (err u114))
 
+(define-constant ERR_EMERGENCY_TOO_EARLY (err u115))
+(define-constant ERR_EMERGENCY_ALREADY_USED (err u116))
+
 (define-data-var template-counter uint u0)
 
 (define-data-var escrow-counter uint u0)
@@ -527,4 +530,83 @@
 
 (define-read-only (get-template-counter)
   (var-get template-counter)
+)
+
+
+(define-map emergency-withdrawals
+  uint
+  { triggered-at: uint, freelancer-amount: uint, client-amount: uint }
+)
+
+(define-public (emergency-withdraw (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_INVALID_ESCROW))
+      (created-at (get created-at escrow))
+      (deadline (get deadline escrow))
+      (current-block stacks-block-height)
+      (total-duration (- deadline created-at))
+      (elapsed-time (- current-block created-at))
+      (elapsed-percentage (/ (* elapsed-time u100) total-duration))
+      (escrow-amount (get amount escrow))
+      (freelancer-payout (if (>= elapsed-percentage u80)
+                           (/ (* escrow-amount u70) u100)
+                           (if (>= elapsed-percentage u65)
+                             (/ (* escrow-amount u50) u100)
+                             (/ (* escrow-amount u30) u100))))
+      (client-refund (- escrow-amount freelancer-payout))
+    )
+    (asserts! (is-eq tx-sender (get freelancer escrow)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status escrow) "active") ERR_ESCROW_NOT_ACTIVE)
+    (asserts! (>= elapsed-percentage u50) ERR_EMERGENCY_TOO_EARLY)
+    (asserts! (< current-block deadline) ERR_ESCROW_EXPIRED)
+    (asserts! (is-none (map-get? emergency-withdrawals escrow-id)) ERR_EMERGENCY_ALREADY_USED)
+    
+    (try! (as-contract (stx-transfer? freelancer-payout tx-sender (get freelancer escrow))))
+    (try! (as-contract (stx-transfer? client-refund tx-sender (get client escrow))))
+    
+    (map-set emergency-withdrawals escrow-id
+      {
+        triggered-at: current-block,
+        freelancer-amount: freelancer-payout,
+        client-amount: client-refund
+      })
+    
+    (map-set escrows escrow-id (merge escrow { status: "emergency-withdrawn" }))
+    (ok { freelancer-amount: freelancer-payout, client-amount: client-refund })
+  )
+)
+
+(define-read-only (get-emergency-status (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_INVALID_ESCROW))
+      (created-at (get created-at escrow))
+      (deadline (get deadline escrow))
+      (current-block stacks-block-height)
+      (total-duration (- deadline created-at))
+      (elapsed-time (- current-block created-at))
+      (elapsed-percentage (/ (* elapsed-time u100) total-duration))
+      (escrow-amount (get amount escrow))
+      (eligible (and 
+                  (>= elapsed-percentage u50)
+                  (< current-block deadline)
+                  (is-eq (get status escrow) "active")))
+      (freelancer-payout (if (>= elapsed-percentage u80)
+                           (/ (* escrow-amount u70) u100)
+                           (if (>= elapsed-percentage u65)
+                             (/ (* escrow-amount u50) u100)
+                             (/ (* escrow-amount u30) u100))))
+    )
+    (ok {
+      eligible: eligible,
+      elapsed-percentage: elapsed-percentage,
+      freelancer-payout: freelancer-payout,
+      client-refund: (- escrow-amount freelancer-payout)
+    })
+  )
+)
+
+(define-read-only (get-emergency-withdrawal (escrow-id uint))
+  (map-get? emergency-withdrawals escrow-id)
 )
