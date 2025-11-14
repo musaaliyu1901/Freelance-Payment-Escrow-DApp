@@ -20,6 +20,12 @@
 (define-constant ERR_EMERGENCY_TOO_EARLY (err u115))
 (define-constant ERR_EMERGENCY_ALREADY_USED (err u116))
 
+(define-constant ERR_INVALID_AMENDMENT (err u117))
+(define-constant ERR_AMENDMENT_EXPIRED (err u118))
+(define-constant ERR_ALREADY_RESPONDED (err u119))
+
+(define-data-var amendment-counter uint u0)
+
 (define-data-var template-counter uint u0)
 
 (define-data-var escrow-counter uint u0)
@@ -609,4 +615,108 @@
 
 (define-read-only (get-emergency-withdrawal (escrow-id uint))
   (map-get? emergency-withdrawals escrow-id)
+)
+
+
+(define-map amendments
+  uint
+  {
+    escrow-id: uint,
+    proposer: principal,
+    amount-change: int,
+    deadline-change: int,
+    new-description: (optional (string-ascii 256)),
+    status: (string-ascii 20),
+    created-at: uint,
+    expires-at: uint
+  }
+)
+
+(define-map amendment-responses
+  { amendment-id: uint, party: principal }
+  { accepted: bool, responded-at: uint }
+)
+
+(define-public (propose-amendment (escrow-id uint) (amount-change int) (deadline-change int) (new-description (optional (string-ascii 256))) (valid-for-blocks uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_INVALID_ESCROW))
+      (amendment-id (+ (var-get amendment-counter) u1))
+    )
+    (asserts! (or (is-eq tx-sender (get client escrow)) (is-eq tx-sender (get freelancer escrow))) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status escrow) "active") ERR_ESCROW_NOT_ACTIVE)
+    (asserts! (> valid-for-blocks u0) ERR_INVALID_AMENDMENT)
+    (map-set amendments amendment-id
+      {
+        escrow-id: escrow-id,
+        proposer: tx-sender,
+        amount-change: amount-change,
+        deadline-change: deadline-change,
+        new-description: new-description,
+        status: "pending",
+        created-at: stacks-block-height,
+        expires-at: (+ stacks-block-height valid-for-blocks)
+      }
+    )
+    (var-set amendment-counter amendment-id)
+    (ok amendment-id)
+  )
+)
+
+(define-public (respond-to-amendment (amendment-id uint) (accept bool))
+  (let
+    (
+      (amendment (unwrap! (map-get? amendments amendment-id) ERR_INVALID_AMENDMENT))
+      (escrow (unwrap! (map-get? escrows (get escrow-id amendment)) ERR_INVALID_ESCROW))
+    )
+    (asserts! (not (is-eq tx-sender (get proposer amendment))) ERR_NOT_AUTHORIZED)
+    (asserts! (or (is-eq tx-sender (get client escrow)) (is-eq tx-sender (get freelancer escrow))) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status amendment) "pending") ERR_INVALID_AMENDMENT)
+    (asserts! (<= stacks-block-height (get expires-at amendment)) ERR_AMENDMENT_EXPIRED)
+    (asserts! (is-none (map-get? amendment-responses { amendment-id: amendment-id, party: tx-sender })) ERR_ALREADY_RESPONDED)
+    (map-set amendment-responses { amendment-id: amendment-id, party: tx-sender }
+      { accepted: accept, responded-at: stacks-block-height }
+    )
+    (begin
+      (if accept
+        (try! (execute-amendment amendment-id))
+        (map-set amendments amendment-id (merge amendment { status: "rejected" }))
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-private (execute-amendment (amendment-id uint))
+  (let
+    (
+      (amendment (unwrap! (map-get? amendments amendment-id) ERR_INVALID_AMENDMENT))
+      (escrow (unwrap! (map-get? escrows (get escrow-id amendment)) ERR_INVALID_ESCROW))
+      (new-amount (to-uint (+ (to-int (get amount escrow)) (get amount-change amendment))))
+      (new-deadline (to-uint (+ (to-int (get deadline escrow)) (get deadline-change amendment))))
+    )
+    (if (> (get amount-change amendment) 0)
+      (try! (stx-transfer? (to-uint (get amount-change amendment)) (get client escrow) (as-contract tx-sender)))
+      (if (< (get amount-change amendment) 0)
+        (try! (as-contract (stx-transfer? (to-uint (- 0 (get amount-change amendment))) tx-sender (get client escrow))))
+        true
+      )
+    )
+    (map-set escrows (get escrow-id amendment)
+      (merge escrow {
+        amount: new-amount,
+        deadline: new-deadline,
+        description: (default-to (get description escrow) (get new-description amendment))
+      })
+    )
+    (ok (map-set amendments amendment-id (merge amendment { status: "executed" })))
+  )
+)
+
+(define-read-only (get-amendment (amendment-id uint))
+  (map-get? amendments amendment-id)
+)
+
+(define-read-only (get-amendment-response (amendment-id uint) (party principal))
+  (map-get? amendment-responses { amendment-id: amendment-id, party: party })
 )
